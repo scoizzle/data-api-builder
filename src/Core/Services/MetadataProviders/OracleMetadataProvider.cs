@@ -915,9 +915,9 @@ namespace Azure.DataApiBuilder.Core.Services
             {
                 using OracleCommand command = CreateMetadataCommand(
                     conn,
-                    "SELECT COLUMN_NAME, DATA_TYPE, DATA_DEFAULT, DATA_PRECISION, DATA_SCALE, DATA_LENGTH, CHAR_LENGTH " +
-                    "FROM ALL_TAB_COLUMNS " +
-                    "WHERE OWNER = :owner AND TABLE_NAME = :table_name " +
+                    "SELECT COLUMN_NAME, DATA_TYPE, DATA_DEFAULT, DATA_PRECISION, DATA_SCALE, DATA_LENGTH, CHAR_LENGTH, VIRTUAL_COLUMN " +
+                    "FROM ALL_TAB_COLS " +
+                    "WHERE OWNER = :owner AND TABLE_NAME = :table_name AND USER_GENERATED = 'YES' " +
                     "ORDER BY COLUMN_ID");
                 // DATA_DEFAULT is an Oracle LONG. ODP.NET returns an empty string unless this is set.
                 command.InitialLONGFetchSize = -1;
@@ -936,6 +936,7 @@ namespace Azure.DataApiBuilder.Core.Services
                     row["DATA_SCALE"] = reader.IsDBNull(4) ? DBNull.Value : NormalizeOracleNumber(reader.GetValue(4));
                     row["DATA_LENGTH"] = reader.IsDBNull(5) ? DBNull.Value : NormalizeOracleNumber(reader.GetValue(5));
                     row["CHAR_LENGTH"] = reader.IsDBNull(6) ? DBNull.Value : NormalizeOracleNumber(reader.GetValue(6));
+                    row["VIRTUAL_COLUMN"] = reader.IsDBNull(7) ? DBNull.Value : reader.GetString(7);
                     columns.Rows.Add(row);
                 }
             }
@@ -963,6 +964,7 @@ namespace Azure.DataApiBuilder.Core.Services
             columns.Columns.Add("DATA_SCALE", typeof(object));
             columns.Columns.Add("DATA_LENGTH", typeof(object));
             columns.Columns.Add("CHAR_LENGTH", typeof(object));
+            columns.Columns.Add("VIRTUAL_COLUMN", typeof(string));
             return columns;
         }
 
@@ -1010,6 +1012,16 @@ namespace Azure.DataApiBuilder.Core.Services
                         && !string.IsNullOrEmpty(columnInfo["DATA_DEFAULT"] as string);
 
                     columnDefinition.HasDefault = hasDefault;
+
+                    // ALL_TAB_COLS flags virtual (computed) columns VIRTUAL_COLUMN='YES'. This
+                    // rides on the single column-catalog query, so no separate read-only query
+                    // is needed. Never clear the flag: auto-increment columns are already readonly.
+                    if (allColumnsInTable.Columns.Contains("VIRTUAL_COLUMN")
+                        && columnInfo["VIRTUAL_COLUMN"] is string virtualColumn
+                        && virtualColumn == "YES")
+                    {
+                        columnDefinition.IsReadOnly = true;
+                    }
 
                     if (hasDefault)
                     {
@@ -1303,12 +1315,15 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <summary>
-        /// The schema bind is the stored catalog spelling. Unquoted names were folded at parse.
-        /// A quoted schema is matched exactly.
+        /// GetColumnsAsync already flags virtual columns read-only from the same catalog row.
         /// </summary>
-        protected override string GetSchemaOrDatabaseNameForReadOnlyColumnQuery(string schemaOrDatabaseName)
+        protected override Task PopulateColumnDefinitionsWithReadOnlyFlag(
+            string tableName,
+            string schemaOrDatabaseName,
+            SourceDefinition sourceDefinition,
+            CancellationToken cancellationToken)
         {
-            return schemaOrDatabaseName;
+            return Task.CompletedTask;
         }
 
         /// <summary>

@@ -103,6 +103,49 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         [TestMethod]
+        public void PopulateColumnDefinitionWithHasDefaultAndDbType_MarksVirtualColumnsReadOnly()
+        {
+            (OracleMetadataProvider provider, _) = CreateProvider(autoentity: null);
+            SourceDefinition sourceDefinition = new();
+            sourceDefinition.Columns["COMPUTED"] = new ColumnDefinition { SystemType = typeof(string) };
+            sourceDefinition.Columns["PLAIN"] = new ColumnDefinition { SystemType = typeof(string) };
+
+            System.Data.DataTable columns = new();
+            columns.Columns.Add("COLUMN_NAME", typeof(string));
+            columns.Columns.Add("DATA_TYPE", typeof(string));
+            columns.Columns.Add("DATA_DEFAULT", typeof(string));
+            columns.Columns.Add("DATA_LENGTH", typeof(object));
+            columns.Columns.Add("CHAR_LENGTH", typeof(object));
+            columns.Columns.Add("VIRTUAL_COLUMN", typeof(string));
+
+            System.Data.DataRow computed = columns.NewRow();
+            computed["COLUMN_NAME"] = "COMPUTED";
+            computed["DATA_TYPE"] = "VARCHAR2";
+            computed["DATA_DEFAULT"] = DBNull.Value;
+            computed["DATA_LENGTH"] = 100;
+            computed["CHAR_LENGTH"] = 100;
+            computed["VIRTUAL_COLUMN"] = "YES";
+            columns.Rows.Add(computed);
+
+            System.Data.DataRow plain = columns.NewRow();
+            plain["COLUMN_NAME"] = "PLAIN";
+            plain["DATA_TYPE"] = "VARCHAR2";
+            plain["DATA_DEFAULT"] = DBNull.Value;
+            plain["DATA_LENGTH"] = 100;
+            plain["CHAR_LENGTH"] = 100;
+            plain["VIRTUAL_COLUMN"] = "NO";
+            columns.Rows.Add(plain);
+
+            MethodInfo method = typeof(OracleMetadataProvider).GetMethod(
+                "PopulateColumnDefinitionWithHasDefaultAndDbType",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            method.Invoke(provider, new object[] { sourceDefinition, columns });
+
+            Assert.IsTrue(sourceDefinition.Columns["COMPUTED"].IsReadOnly);
+            Assert.IsFalse(sourceDefinition.Columns["PLAIN"].IsReadOnly);
+        }
+
+        [TestMethod]
         public void CreateMetadataCommand_UsesConfiguredCommandTimeout()
         {
             (OracleMetadataProvider provider, _) = CreateProvider(autoentity: null, commandTimeout: 7);
