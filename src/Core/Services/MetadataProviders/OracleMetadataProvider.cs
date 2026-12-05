@@ -54,6 +54,19 @@ namespace Azure.DataApiBuilder.Core.Services
         /// </summary>
         private readonly HashSet<(string Owner, string Table)> _triggerTables = new();
 
+        /// <summary>
+        /// Column catalog rows keyed by the resolved catalog spelling of (owner, table). Several
+        /// entities can resolve to one catalog object: the same table with different permissions
+        /// or mappings, a linking table that is also an entity, an autoentity overlapping an
+        /// explicit entity, or source strings differing only in case/qualification. One catalog
+        /// read (plus the trigger/view facts derived from it) then serves them all. Values are the
+        /// stored originals; callers receive a <see cref="DataTable.Copy"/> so each entity's
+        /// SourceDefinition can be populated independently.
+        /// Cleared with the trigger caches in <see cref="ResetCatalogCaches"/> so a second
+        /// InitializeAsync on this instance re-reads the catalog.
+        /// </summary>
+        private readonly Dictionary<(string Owner, string Table), DataTable> _columnCatalogByTable = new();
+
         private readonly RuntimeConfigProvider _runtimeConfigProvider;
         private string? _defaultSchemaName;
         private static int _openCursorsWarningEmitted;
@@ -390,10 +403,8 @@ namespace Azure.DataApiBuilder.Core.Services
         /// </summary>
         protected override async Task ResolveCatalogObjectNamesAsync(CancellationToken cancellationToken)
         {
-            // Drop trigger staging from a previous InitializeAsync on this same instance.
-            _sourceTableMap?.Clear();
-            _triggerIdentityByTable?.Clear();
-            _triggerTables?.Clear();
+            // Drop catalog facts from a previous InitializeAsync on this same instance.
+            ResetCatalogCaches();
 
             cancellationToken.ThrowIfCancellationRequested();
             // One connection for every object-type and synonym lookup in this pass.
@@ -417,6 +428,18 @@ namespace Azure.DataApiBuilder.Core.Services
             }
 
             await WarnIfOpenCursorsAreLowAsync(lease.Connection, cancellationToken);
+        }
+
+        /// <summary>
+        /// Drops per-load catalog facts so metadata is re-read on a later InitializeAsync.
+        /// Hot reload constructs a new provider, so this covers the same-instance reload path.
+        /// </summary>
+        private void ResetCatalogCaches()
+        {
+            _sourceTableMap?.Clear();
+            _triggerIdentityByTable?.Clear();
+            _triggerTables?.Clear();
+            _columnCatalogByTable?.Clear();
         }
 
         /// <summary>
@@ -898,17 +921,46 @@ namespace Azure.DataApiBuilder.Core.Services
         /// and DATA_SCALE under stable names and includes DATA_DEFAULT (an Oracle LONG).
         /// Views are listed in ALL_TAB_COLUMNS. Trigger identity is loaded here for tables staged
         /// by <see cref="PopulateTriggerMetadataForTable"/>.
+        /// The catalog read and those derived facts run once per resolved (owner, table) per
+        /// metadata load; every caller still gets its own table to populate a SourceDefinition.
         /// </summary>
         protected override async Task<DataTable> GetColumnsAsync(
             string schemaName,
             string tableName,
             CancellationToken cancellationToken)
         {
+            // Bind the same resolved values the catalog query uses. The default comparer of the
+            // string tuple is ordinal, which is right: these are catalog spellings.
+            string owner = string.IsNullOrEmpty(schemaName) ? GetDefaultSchemaName() : schemaName;
+            string table = tableName;
+            (string Owner, string Table) key = (owner, table);
+
+            if (_columnCatalogByTable.TryGetValue(key, out DataTable? cached))
+            {
+                // LoadTriggerIdentityAsync already short-circuits on _triggerIdentityByTable, so
+                // skipping it loses nothing. LoadViewDeleteRejectionAsync mutates every matching
+                // DatabaseView in EntityToDatabaseObject, and all view entities are registered
+                // before the first column read, so the first call already set the flag on each.
+                return cached.Copy();
+            }
+
+            DataTable columns = await ReadColumnCatalogAsync(owner, table, cancellationToken);
+            _columnCatalogByTable[key] = columns;
+            return columns.Copy();
+        }
+
+        /// <summary>
+        /// Reads one table or view's column catalog plus the trigger identity and view delete
+        /// facts derived from it. Split out so tests can count catalog reads without a database.
+        /// </summary>
+        protected virtual async Task<DataTable> ReadColumnCatalogAsync(
+            string owner,
+            string table,
+            CancellationToken cancellationToken)
+        {
             await using MetadataConnectionLease lease = await LeaseMetadataConnectionAsync(cancellationToken);
             OracleConnection conn = lease.Connection;
 
-            string owner = string.IsNullOrEmpty(schemaName) ? GetDefaultSchemaName() : schemaName;
-            string table = tableName;
             DataTable columns = CreateColumnCatalogTable();
 
             try

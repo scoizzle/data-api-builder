@@ -13,6 +13,7 @@ using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Resolvers;
+using Azure.DataApiBuilder.Core.Resolvers.Factories;
 using Azure.DataApiBuilder.Core.Services;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -187,6 +188,127 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             using OracleCommand command = provider.CreateMetadataCommand(connection, "SELECT 1 FROM DUAL");
 
             Assert.AreEqual(OracleOptions.DEFAULT_COMMAND_TIMEOUT_SECONDS, command.CommandTimeout);
+        }
+
+        [TestMethod]
+        public async Task GetColumnsAsync_ReadsColumnCatalogOncePerResolvedOwnerAndTable()
+        {
+            CountingColumnCatalogProvider provider = CreateCountingColumnCatalogProvider();
+
+            System.Data.DataTable first = await provider.GetColumnsForTest("SYSTEM", "BOOKS", CancellationToken.None);
+            System.Data.DataTable second = await provider.GetColumnsForTest("SYSTEM", "BOOKS", CancellationToken.None);
+
+            // The catalog read and the trigger/view facts derived from it run once for the
+            // resolved (owner, table); the second entity reuses the cached rows.
+            Assert.AreEqual(1, provider.ColumnCatalogReads);
+
+            // Each caller gets its own table so it can populate its own SourceDefinition.
+            Assert.AreNotSame(first, second);
+            Assert.AreEqual(first.Columns.Count, second.Columns.Count);
+            Assert.AreEqual(first.Rows.Count, second.Rows.Count);
+            for (int row = 0; row < first.Rows.Count; row++)
+            {
+                for (int column = 0; column < first.Columns.Count; column++)
+                {
+                    Assert.AreEqual(
+                        first.Rows[row][column],
+                        second.Rows[row][column],
+                        $"value differs at row {row}, column {first.Columns[column].ColumnName}");
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task GetColumnsAsync_ResetCatalogCachesReloadsColumnCatalog()
+        {
+            CountingColumnCatalogProvider provider = CreateCountingColumnCatalogProvider();
+            await provider.GetColumnsForTest("SYSTEM", "BOOKS", CancellationToken.None);
+            await provider.GetColumnsForTest("SYSTEM", "BOOKS", CancellationToken.None);
+            Assert.AreEqual(1, provider.ColumnCatalogReads);
+
+            typeof(OracleMetadataProvider)
+                .GetMethod("ResetCatalogCaches", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(provider, null);
+
+            await provider.GetColumnsForTest("SYSTEM", "BOOKS", CancellationToken.None);
+            Assert.AreEqual(2, provider.ColumnCatalogReads);
+        }
+
+        /// <summary>
+        /// Exercises the cache without a database: overrides the column-catalog read and counts
+        /// it, so a cache hit is observable as a read that does not happen.
+        /// </summary>
+        private sealed class CountingColumnCatalogProvider : OracleMetadataProvider
+        {
+            public CountingColumnCatalogProvider(
+                RuntimeConfigProvider runtimeConfigProvider,
+                RuntimeConfigValidator runtimeConfigValidator,
+                IAbstractQueryManagerFactory queryManagerFactory,
+                ILogger<ISqlMetadataProvider> logger,
+                string dataSourceName)
+                : base(runtimeConfigProvider, runtimeConfigValidator, queryManagerFactory, logger, dataSourceName)
+            {
+            }
+
+            public int ColumnCatalogReads { get; private set; }
+
+            public Task<System.Data.DataTable> GetColumnsForTest(
+                string schemaName,
+                string tableName,
+                CancellationToken cancellationToken) =>
+                GetColumnsAsync(schemaName, tableName, cancellationToken);
+
+            protected override Task<System.Data.DataTable> ReadColumnCatalogAsync(
+                string owner,
+                string table,
+                CancellationToken cancellationToken)
+            {
+                ColumnCatalogReads++;
+                System.Data.DataTable columns = new();
+                columns.Columns.Add("COLUMN_NAME", typeof(string));
+                columns.Columns.Add("DATA_TYPE", typeof(string));
+                columns.Columns.Add("DATA_DEFAULT", typeof(string));
+                columns.Columns.Add("DATA_PRECISION", typeof(object));
+                columns.Columns.Add("DATA_SCALE", typeof(object));
+                columns.Columns.Add("DATA_LENGTH", typeof(object));
+                columns.Columns.Add("CHAR_LENGTH", typeof(object));
+                columns.Columns.Add("VIRTUAL_COLUMN", typeof(string));
+
+                System.Data.DataRow row = columns.NewRow();
+                row["COLUMN_NAME"] = "ID";
+                row["DATA_TYPE"] = "NUMBER";
+                row["DATA_DEFAULT"] = DBNull.Value;
+                row["DATA_PRECISION"] = 10;
+                row["DATA_SCALE"] = 0;
+                row["DATA_LENGTH"] = 22;
+                row["CHAR_LENGTH"] = DBNull.Value;
+                row["VIRTUAL_COLUMN"] = "NO";
+                columns.Rows.Add(row);
+                return Task.FromResult(columns);
+            }
+        }
+
+        private static CountingColumnCatalogProvider CreateCountingColumnCatalogProvider()
+        {
+            RuntimeConfig runtimeConfig = new(
+                Schema: string.Empty,
+                DataSource: new DataSource(
+                    DatabaseType.Oracle,
+                    "User Id=system;Password=x;Data Source=localhost:1521/x",
+                    Options: null),
+                Entities: new RuntimeEntities(new Dictionary<string, Entity>()));
+            RuntimeConfigProvider configProvider = TestHelper.GenerateInMemoryRuntimeConfigProvider(runtimeConfig);
+
+            Mock<IAbstractQueryManagerFactory> factory = new();
+            factory.Setup(x => x.GetQueryBuilder(DatabaseType.Oracle)).Returns(Mock.Of<IQueryBuilder>());
+            factory.Setup(x => x.GetQueryExecutor(DatabaseType.Oracle)).Returns(Mock.Of<IQueryExecutor>());
+
+            return new CountingColumnCatalogProvider(
+                configProvider,
+                runtimeConfigValidator: null!,
+                factory.Object,
+                NullLogger<ISqlMetadataProvider>.Instance,
+                configProvider.GetConfig().DefaultDataSourceName);
         }
 
         private static (OracleMetadataProvider Provider, RuntimeConfigProvider ConfigProvider) CreateProvider(
