@@ -228,7 +228,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             StringAssert.Contains(query, "\"dab_page_cte\" AS ( SELECT /*+ MATERIALIZE */", query);
             StringAssert.Contains(query, "((\"TABLE0\".\"ID\" = @param0) OR (\"TABLE0\".\"ID\" = @param1))", query);
             StringAssert.Contains(query, "INNER JOIN (SELECT DISTINCT \"c0\" FROM \"dab_page_cte\") \"dab_page\"", query);
-            StringAssert.Contains(query, "INNER JOIN (SELECT DISTINCT \"id\" FROM \"table1_rows_cte\" WHERE \"rn\" <= 50) \"dab_restrict_0\"", query);
+            StringAssert.Contains(query, "INNER JOIN (SELECT DISTINCT \"id\" FROM ( SELECT \"TABLE1\".\"id\" AS \"id\", \"TABLE1\".\"parent_id\" AS \"k0\"", query);
+            StringAssert.Contains(query, "WHERE \"rn\" <= 50) \"dab_restrict_0\"", query);
             Assert.AreEqual(2, System.Text.RegularExpressions.Regex.Matches(query, "FETCH NEXT 100 ROWS ONLY").Count, query);
         }
 
