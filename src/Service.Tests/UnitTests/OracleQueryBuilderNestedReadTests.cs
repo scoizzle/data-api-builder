@@ -29,17 +29,16 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
     public class OracleQueryBuilderNestedReadTests
     {
         [TestMethod]
-        public void Build_NestedListRelationship_UsesKeyedAggregateCte()
+        public void Build_NestedListRelationship_UsesKeyedAggregateView()
         {
             (SqlQueryStructure parent, _) = CreateParentWithListChild(PredicateOperation.Equal);
 
             string query = new OracleQueryBuilder().Build(parent);
 
             // The request page is materialized first (with the columns the final query needs) and
-            // bounds the relationship aggregate.
-            // MATERIALIZE keeps the page from being inlined into its multiple readers; inlining
-            // a query name whose definition references another one raises ORA-32036 on some
-            // Oracle versions.
+            // bounds the relationship aggregate. It is the only WITH query name and refers to no
+            // other query name, so no ORA-32036 inlining case exists. MATERIALIZE only keeps the
+            // page from being recomputed once per reader where Oracle honors the hint.
             StringAssert.StartsWith(query, "WITH \"dab_page_cte\" AS ( SELECT /*+ MATERIALIZE */ \"TABLE0\".\"ID\" AS \"ID\", \"TABLE0\".\"ID\" AS \"c0\"");
             StringAssert.Contains(query, "FROM \"DBO\".\"PARENTS\" \"TABLE0\"");
             StringAssert.Contains(query, "ORDER BY \"TABLE0\".\"ID\" ASC OFFSET 0 ROWS FETCH NEXT 100 ROWS ONLY");
@@ -47,8 +46,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             StringAssert.Contains(query, "INNER JOIN (SELECT DISTINCT \"c0\" FROM \"dab_page_cte\") \"dab_page\" ON (\"dab_page\".\"c0\" = \"TABLE1\".\"parent_id\")");
             StringAssert.Contains(query, "ROW_NUMBER() OVER (PARTITION BY \"TABLE1\".\"parent_id\" ORDER BY \"TABLE1\".\"id\" ASC)");
             StringAssert.Contains(query, "GROUP BY \"k0\"");
+            // The child aggregate is an inline view, not a WITH step.
+            StringAssert.Contains(query, "FROM \"dab_page_cte\" \"TABLE0\" LEFT OUTER JOIN ( SELECT \"k0\", COALESCE(JSON_ARRAYAGG(");
             // The final query reads the page instead of re-applying the root predicates.
-            StringAssert.Contains(query, "FROM \"dab_page_cte\" \"TABLE0\" LEFT OUTER JOIN \"table1_subq_cte\" ON \"table1_subq_cte\".\"k0\" = \"TABLE0\".\"ID\"");
+            StringAssert.Contains(query, ") \"table1_subq_cte\" ON \"table1_subq_cte\".\"k0\" = \"TABLE0\".\"ID\"");
             StringAssert.Contains(query, "WHERE 1 = 1");
             // JSON is built after the per-parent top-N filter, not for every ranked row.
             // The child's rows are ranked first; descendant joins and JSON build only for the
@@ -93,12 +94,12 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         /// <summary>
-        /// A nested-relationship filter on a paged root becomes a DISTINCT key CTE. That CTE
-        /// replaces the EXISTS probe, so it must carry the related entity's read policy;
+        /// A nested-relationship filter on a paged root becomes a DISTINCT key inline view. That
+        /// view replaces the EXISTS probe, so it must carry the related entity's read policy;
         /// otherwise a caller can filter parents by child rows the policy hides.
         /// </summary>
         [TestMethod]
-        public void Build_NestedFilterKeySetCte_AppliesRelatedEntityReadPolicy()
+        public void Build_NestedFilterKeySetInlineView_AppliesRelatedEntityReadPolicy()
         {
             (SqlQueryStructure parent, _) = CreateParentWithListChild(PredicateOperation.Equal);
             SqlQueryStructure exists = CreateCorrelatedExistsStructure(readPolicy: "(\"OWNER\" = @policy0)");
@@ -106,10 +107,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             string query = new OracleQueryBuilder().Build(parent);
 
-            string keySet = CteBody(query, "dab_filter_cte_0");
-            StringAssert.Contains(keySet, "SELECT DISTINCT \"TABLE9\".\"PARENT_ID\" AS \"k0\" FROM \"DBO\".\"NOTES\" \"TABLE9\"", query);
-            StringAssert.Contains(keySet, "(\"TABLE9\".\"OWNER\" = @policy0)", query);
-            StringAssert.Contains(query, "INNER JOIN \"dab_filter_cte_0\" ON (\"dab_filter_cte_0\".\"k0\" = \"TABLE0\".\"ID\")", query);
+            StringAssert.Contains(
+                query,
+                "INNER JOIN ( SELECT DISTINCT \"TABLE9\".\"PARENT_ID\" AS \"k0\" FROM \"DBO\".\"NOTES\" \"TABLE9\" WHERE (\"TABLE9\".\"OWNER\" = @policy0) ) \"dab_filter_cte_0\" ON (\"dab_filter_cte_0\".\"k0\" = \"TABLE0\".\"ID\")",
+                query);
             // The policy is enforced only through the key set: the EXISTS probe is replaced.
             Assert.AreEqual(1, Regex.Matches(query, "@policy0").Count, query);
         }
@@ -215,11 +216,15 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             string query = new OracleQueryBuilder().Build(root);
 
             StringAssert.Contains(query, "INNER JOIN (SELECT DISTINCT \"c0\" FROM \"dab_page_cte\") \"dab_page\" ON (\"dab_page\".\"c0\" = \"TABLE1\".\"parent_id\")", query);
-            StringAssert.Contains(query, "\"table1_rows_cte\" AS ( SELECT /*+ MATERIALIZE */", query);
-            StringAssert.Contains(query, "INNER JOIN (SELECT DISTINCT \"id\" FROM \"table1_rows_cte\" WHERE \"rn\" <= 50) \"dab_restrict_0\" ON (\"dab_restrict_0\".\"id\" = \"TABLE2\".\"parent_id\")", query);
+            // The page-restricted level-1 row source is an inline view, repeated where the level-2
+            // aggregate and its descendant restriction read it.
+            StringAssert.Contains(query, "INNER JOIN (SELECT DISTINCT \"id\" FROM ( SELECT \"TABLE1\".\"id\" AS \"id\", \"TABLE1\".\"parent_id\" AS \"k0\", ROW_NUMBER() OVER (PARTITION BY \"TABLE1\".\"parent_id\" ORDER BY \"TABLE1\".\"id\" ASC) AS \"rn\" FROM \"DBO\".\"LEVEL1\" \"TABLE1\" INNER JOIN (SELECT DISTINCT \"c0\" FROM \"dab_page_cte\") \"dab_page\" ON (\"dab_page\".\"c0\" = \"TABLE1\".\"parent_id\") WHERE 1 = 1 ) WHERE \"rn\" <= 50) \"dab_restrict_0\" ON (\"dab_restrict_0\".\"id\" = \"TABLE2\".\"parent_id\")", query);
             Assert.IsFalse(query.Contains("table2_rows_cte", StringComparison.Ordinal), query);
             Assert.IsFalse(query.Contains("FROM \"DBO\".\"LEVEL2\" \"TABLE2\" WHERE 1 = 1 )", StringComparison.Ordinal), query);
-            Assert.IsTrue(query.IndexOf("\"table1_rows_cte\" AS (", StringComparison.Ordinal) < query.IndexOf("\"table2_subq_cte\" AS (", StringComparison.Ordinal), query);
+            Assert.IsTrue(
+                query.IndexOf("FROM \"DBO\".\"LEVEL1\" \"TABLE1\"", StringComparison.Ordinal)
+                < query.IndexOf("\"table2_subq_cte\" ON", StringComparison.Ordinal),
+                query);
         }
 
         [TestMethod]
@@ -229,14 +234,16 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             string query = new OracleQueryBuilder().Build(root);
 
-            StringAssert.Contains(query, "FROM \"table1_rows_cte\" WHERE \"rn\" <= 50", query);
-            StringAssert.Contains(query, "FROM \"table2_rows_cte\" WHERE \"rn\" <= 25", query);
+            StringAssert.Contains(query, "WHERE \"rn\" <= 50) \"dab_restrict_0\"", query);
+            StringAssert.Contains(query, "WHERE \"rn\" <= 25) \"dab_restrict_1\"", query);
             StringAssert.Contains(query, "\"dab_restrict_0\"", query);
             StringAssert.Contains(query, "\"dab_restrict_1\"", query);
             Assert.IsFalse(query.Contains("table3_rows_cte", StringComparison.Ordinal), query);
+            // Level-1's ranked row source is embedded in the level-2 aggregate's descendant
+            // restriction before the level-2 aggregate itself is joined.
             Assert.IsTrue(
-                query.IndexOf("\"table1_rows_cte\" AS (", StringComparison.Ordinal)
-                < query.IndexOf("\"table2_rows_cte\" AS (", StringComparison.Ordinal),
+                query.IndexOf("FROM \"DBO\".\"LEVEL1\" \"TABLE1\"", StringComparison.Ordinal)
+                < query.IndexOf("\"table2_subq_cte\" ON", StringComparison.Ordinal),
                 query);
         }
 
@@ -252,9 +259,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             string query = new OracleQueryBuilder().Build(root);
 
+            StringAssert.Contains(query, "INNER JOIN (SELECT DISTINCT \"id\", \"tenant\" FROM ( SELECT", query);
             StringAssert.Contains(
                 query,
-                "INNER JOIN (SELECT DISTINCT \"id\", \"tenant\" FROM \"table1_rows_cte\" WHERE \"rn\" <= 50) \"dab_restrict_0\" ON (\"dab_restrict_0\".\"id\" = \"TABLE2\".\"parent_id\" AND \"dab_restrict_0\".\"tenant\" = \"TABLE2\".\"tenant_id\")",
+                "\"dab_restrict_0\" ON (\"dab_restrict_0\".\"id\" = \"TABLE2\".\"parent_id\" AND \"dab_restrict_0\".\"tenant\" = \"TABLE2\".\"tenant_id\")",
                 query);
         }
 
@@ -271,24 +279,26 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             string query = new OracleQueryBuilder().Build(root);
 
-            StringAssert.Contains(query, "\"table1_rows_cte\"", query);
+            StringAssert.Contains(query, "FROM \"DBO\".\"LEVEL1\" \"TABLE1\"", query);
+            StringAssert.Contains(query, "\"table1_subq_cte\"", query);
             StringAssert.Contains(query, "LEFT OUTER JOIN LATERAL", query);
             Assert.IsFalse(query.Contains("dab_restrict_", StringComparison.Ordinal), query);
         }
 
         /// <summary>
         /// With max-page-size -1 a nested list can ask for Int32.MaxValue rows; hasNextPage adds
-        /// one, so Limit() is 2147483648. The hoisted rows CTE must emit that bound, not overflow.
+        /// one, so Limit() is 2147483648. The inline ranked row source must emit that bound, not
+        /// overflow.
         /// </summary>
         [TestMethod]
-        public void Build_HoistedRowsCteWithLimitAboveInt32_EmitsRankBound()
+        public void Build_NestedRankBoundWithLimitAboveInt32_EmitsRankBound()
         {
             SqlQueryStructure root = CreateChainedList(levels: 3, rootOrdered: true);
             SetLimit(root.JoinQueries["table1_subq"], (uint)int.MaxValue + 1);
 
             string query = new OracleQueryBuilder().Build(root);
 
-            StringAssert.Contains(query, "FROM \"table1_rows_cte\" WHERE \"rn\" <= 2147483648) \"dab_restrict_0\"", query);
+            StringAssert.Contains(query, "WHERE \"rn\" <= 2147483648) \"dab_restrict_0\"", query);
         }
 
         /// <summary>
@@ -323,6 +333,42 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         [TestMethod]
+        public void Build_NestedReads_EmitOnlyThePageAsQueryName()
+        {
+            (SqlQueryStructure depthOne, _) = CreateParentWithListChild(PredicateOperation.Equal);
+            SqlQueryStructure threeLevel = CreateChainedList(levels: 3, rootOrdered: true);
+            SqlQueryStructure fourLevel = CreateChainedList(levels: 4, rootOrdered: true);
+            (SqlQueryStructure filtered, _) = CreateParentWithListChild(PredicateOperation.Equal);
+            filtered.Predicates.Add(new Predicate(
+                null,
+                PredicateOperation.EXISTS,
+                new PredicateOperand(CreateCorrelatedExistsStructure(readPolicy: "(\"OWNER\" = @policy0)"))));
+            SqlQueryStructure noPage = CreateChainedList(levels: 3, rootOrdered: false);
+
+            AssertOnlyPageQueryName(new OracleQueryBuilder().Build(depthOne), hasPage: true);
+            AssertOnlyPageQueryName(new OracleQueryBuilder().Build(threeLevel), hasPage: true);
+            AssertOnlyPageQueryName(new OracleQueryBuilder().Build(fourLevel), hasPage: true);
+            AssertOnlyPageQueryName(new OracleQueryBuilder().Build(filtered), hasPage: true);
+            AssertOnlyPageQueryName(new OracleQueryBuilder().Build(noPage), hasPage: false);
+        }
+
+        private static void AssertOnlyPageQueryName(string query, bool hasPage)
+        {
+            const string QueryNamePattern = "\"[A-Za-z0-9_]+\" AS \\( ";
+            MatchCollection matches = Regex.Matches(query, QueryNamePattern);
+            Assert.IsFalse(query.Contains("_rows_cte", StringComparison.Ordinal), query);
+            if (!hasPage)
+            {
+                Assert.AreEqual(0, matches.Count, query);
+                Assert.IsFalse(query.StartsWith("WITH ", StringComparison.Ordinal), query);
+                return;
+            }
+
+            Assert.AreEqual(1, matches.Count, query);
+            Assert.AreEqual("\"dab_page_cte\" AS ( ", matches[0].Value, query);
+        }
+
+        [TestMethod]
         public void Build_AssociativeChildAtDepthTwo_KeepsSingleBlockShape()
         {
             SqlQueryStructure root = CreateChainedList(levels: 4, rootOrdered: true);
@@ -342,13 +388,13 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             string query = new OracleQueryBuilder().Build(root);
 
-            StringAssert.Contains(query, "\"table1_rows_cte\"", query);
+            StringAssert.Contains(query, "FROM \"DBO\".\"LEVEL1\" \"TABLE1\" INNER JOIN (SELECT DISTINCT \"c0\" FROM \"dab_page_cte\")", query);
             Assert.IsFalse(query.Contains("table2_rows_cte", StringComparison.Ordinal), query);
             StringAssert.Contains(query, "INNER JOIN \"DBO\".\"LINK\" \"TABLE9\"", query);
-            string level3 = CteBody(query, "table3_subq_cte");
+            string level3 = InlineViewBody(query, "table3_subq_cte");
             Assert.IsFalse(level3.Contains("dab_restrict_", StringComparison.Ordinal), level3);
             Assert.IsFalse(level3.Contains("dab_page", StringComparison.Ordinal), level3);
-            string level2Sql = CteBody(query, "table2_subq_cte");
+            string level2Sql = InlineViewBody(query, "table2_subq_cte");
             StringAssert.Contains(level2Sql, "\"dab_restrict_0\"", level2Sql);
             StringAssert.Contains(level2Sql, "ROW_NUMBER()", level2Sql);
             StringAssert.Contains(level2Sql, "INNER JOIN \"DBO\".\"LINK\" \"TABLE9\"", level2Sql);
@@ -369,22 +415,26 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         [TestMethod]
-        public void Build_ToOneWithDescendantsAndPolicy_HoistsRowsCteWithoutRank()
+        public void Build_ToOneWithDescendantsAndPolicy_UsesInlineRankedSourceWithoutRank()
         {
             SqlQueryStructure root = CreateToOneWithListDescendant(withReadPolicy: true);
 
             string query = new OracleQueryBuilder().Build(root);
 
-            StringAssert.Contains(query, "\"table1_rows_cte\" AS ( SELECT /*+ MATERIALIZE */", query);
-            string rows = CteBody(query, "table1_rows_cte");
+            string rows = InlineViewBody(query, "TABLE1");
+            StringAssert.StartsWith(rows, "( SELECT \"TABLE1\".\"ID\" AS \"ID\", \"TABLE1\".\"ID\" AS \"k0\"", rows);
             Assert.IsFalse(rows.Contains("ROW_NUMBER()", StringComparison.Ordinal), rows);
             Assert.IsFalse(rows.Contains("\"rn\"", StringComparison.Ordinal), rows);
-            // The hoisted rows CTE feeds the descendant restriction, so the child's read policy
+            // The ranked inline source feeds the descendant restriction, so the child's read policy
             // must filter it; otherwise the grandchild join sees rows the caller cannot read.
             StringAssert.Contains(rows, "(\"TABLE1\".\"ID\" = @param0)", rows);
             StringAssert.Contains(
                 query,
-                "INNER JOIN (SELECT DISTINCT \"ID\" FROM \"table1_rows_cte\") \"dab_restrict_0\" ON (\"dab_restrict_0\".\"ID\" = \"TABLE2\".\"parent_id\")",
+                "INNER JOIN (SELECT DISTINCT \"ID\" FROM ( SELECT \"TABLE1\".\"ID\" AS \"ID\", \"TABLE1\".\"ID\" AS \"k0\"",
+                query);
+            StringAssert.Contains(
+                query,
+                ") \"dab_restrict_0\" ON (\"dab_restrict_0\".\"ID\" = \"TABLE2\".\"parent_id\")",
                 query);
         }
 
@@ -580,24 +630,28 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             return parent;
         }
 
-        private static string CteBody(string query, string cteName)
+        /// <summary>
+        /// Returns the parenthesised SQL of the inline view aliased <paramref name="alias"/>, i.e.
+        /// the text matched by <c>( ... ) "alias"</c>.
+        /// </summary>
+        private static string InlineViewBody(string query, string alias)
         {
-            string marker = $"\"{cteName}\" AS (";
-            int start = query.IndexOf(marker, StringComparison.Ordinal);
-            Assert.IsTrue(start >= 0, query);
+            string marker = $") \"{alias}\"";
+            int end = query.IndexOf(marker, StringComparison.Ordinal);
+            Assert.IsTrue(end >= 0, query);
             int depth = 0;
-            for (int i = start + marker.Length - 1; i < query.Length; i++)
+            for (int i = end; i >= 0; i--)
             {
-                if (query[i] == '(')
+                if (query[i] == ')')
                 {
                     depth++;
                 }
-                else if (query[i] == ')')
+                else if (query[i] == '(')
                 {
                     depth--;
                     if (depth == 0)
                     {
-                        return query.Substring(start, i - start + 1);
+                        return query.Substring(i, end - i + 1);
                     }
                 }
             }

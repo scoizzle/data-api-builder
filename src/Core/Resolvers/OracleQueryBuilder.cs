@@ -313,17 +313,19 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
         /// <summary>
         /// Per-query state for the keyed-CTE strategy. Every nested relationship that can be
-        /// de-correlated becomes one CTE aggregating its JSON fragment once per parent key; the
-        /// parent joins it on the relationship columns. CTEs are appended leaf-first, so a CTE can
-        /// reference the CTEs registered for its own nested relationships before itself.
+        /// de-correlated becomes one keyed aggregate inline view that aggregates its JSON
+        /// fragment once per parent key; the parent joins it on the relationship columns.
+        /// <see cref="Ctes"/> holds the WITH entries, which after this change is only the
+        /// request page (<c>dab_page_cte</c>).
         /// </summary>
         private sealed class OracleBuildContext
         {
             public SqlQueryStructure? RootStructure { get; set; }
 
+            /// <summary>WITH entries. Only <c>dab_page_cte</c> is ever added here.</summary>
             public List<string> Ctes { get; } = new();
 
-            /// <summary>JoinQueries alias (e.g. "table1_subq") to the CTE carrying its JSON.</summary>
+            /// <summary>JoinQueries alias (e.g. "table1_subq") to the inline view carrying its JSON.</summary>
             public Dictionary<string, string> CteNameByJoinAlias { get; } = new(StringComparer.Ordinal);
 
             /// <summary>Name of the request-page CTE, when one was emitted.</summary>
@@ -344,11 +346,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             /// </summary>
             public Dictionary<string, string> InlineJsonByJoinAlias { get; } = new(StringComparer.Ordinal);
 
-            /// <summary>Counter used to name set-based nested-filter key CTEs.</summary>
+            /// <summary>Counter used to name set-based nested-filter key inline views.</summary>
             public int NextFilterCteId { get; set; }
 
             /// <summary>
-            /// Page predicates with nested-relationship filters rewritten as set-based key CTEs.
+            /// Page predicates with nested-relationship filters rewritten as set-based key joins.
             /// Reused by the final query when it does not read the page CTE.
             /// </summary>
             public List<Predicate>? PagePredicatesOverride { get; set; }
@@ -361,24 +363,18 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             /// <summary>Next <c>dab_restrict_N</c> alias for a depth-2+ key join.</summary>
             public int NextRestrictId { get; set; }
-
-            /// <summary>Disambiguator used when two rows CTEs would otherwise share a name.</summary>
-            public int NextRowsCteId { get; set; }
-
-            /// <summary>Hoisted ranked-row CTE names already registered in this query.</summary>
-            public HashSet<string> RowsCteNames { get; } = new(StringComparer.Ordinal);
         }
 
         /// <summary>
         /// Parent-key source that bounds one relationship aggregate. The root source is
         /// <c>dab_page_cte</c> (no rank column; the page FETCH already applied the limit).
-        /// A deeper source is a parent's materialized rows CTE, and <see cref="HasRank"/>
+        /// A deeper source is the parent's inline ranked row source, and <see cref="HasRank"/>
         /// adds <c>WHERE "rn" &lt;= RankLimit</c> so the DISTINCT list is the parent's top-N keys.
         /// Each child projects only its own correlation columns from <see cref="FromClause"/>.
         /// </summary>
         private sealed class KeyRestriction
         {
-            /// <summary>Quoted CTE name the DISTINCT key set is read from.</summary>
+            /// <summary>Parent row source the DISTINCT key set is read from.</summary>
             public required string FromClause { get; init; }
 
             /// <summary>Parent correlation expression (<c>Build(column)</c>) to the source column alias.</summary>
@@ -484,8 +480,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// Appends a join for every nested relationship of <paramref name="parent"/>: to-one
         /// relationships whose correlated columns are the child's primary key are flattened into
         /// the parent row source (no CTE, no ranking, inline JSON); other relationships become
-        /// keyed aggregate CTEs; anything that cannot be de-correlated keeps the correlated
-        /// LATERAL fallback.
+        /// keyed aggregate inline views; anything that cannot be de-correlated keeps the
+        /// correlated LATERAL fallback.
         /// </summary>
         private void AddRelationshipJoins(
             SqlQueryStructure parent,
@@ -516,12 +512,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                             ? null
                             : BuildPageJoin(correlationKeys, keyRestriction, context);
                         if (TryBuildChildCte(joinQuery.Key, child, correlationKeys, correlationPredicates,
-                                context, pageJoin, out string cteName,
+                                context, pageJoin, out string cteName, out string cteSql,
                                 out List<(string KeyAlias, string ParentExpression)> joinKeys))
                         {
                             string onClause = string.Join(" AND ", joinKeys.Select(
                                 joinKey => $"{QuoteIdentifier(cteName)}.{QuoteIdentifier(joinKey.KeyAlias)} = {joinKey.ParentExpression}"));
-                            fromSql += $" LEFT OUTER JOIN {QuoteIdentifier(cteName)} ON {onClause}";
+                            fromSql += $" LEFT OUTER JOIN ( {cteSql} ) {QuoteIdentifier(cteName)} ON {onClause}";
                             continue;
                         }
                     }
@@ -761,8 +757,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // child table once per candidate parent. On large child tables without a parent/date
             // composite index Oracle can turn that into an index join over the whole date range
             // (minutes for a page). For the page computation, ANDed nested filters are rewritten
-            // into set-based DISTINCT key CTEs joined once; predicates under OR/NOT are left as
-            // EXISTS to preserve semantics.
+            // into set-based DISTINCT key inline views joined once; predicates under OR/NOT are
+            // left as EXISTS to preserve semantics.
             List<string> filterKeySetJoins = new();
             List<Predicate> pagePredicates = new();
             foreach (Predicate predicate in root.Predicates)
@@ -774,11 +770,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             string baseFrom = $"{QuoteRelation(root.DatabaseObject.SchemaName, root.DatabaseObject.Name)} " +
                               $"{QuoteTableAlias(root.SourceAlias)}{Build(root.Joins)}" +
                               string.Concat(filterKeySetJoins);
-            // The page CTE is read by the final query and by every direct child aggregate, and
-            // its definition may reference a set-based filter CTE. Some Oracle versions inline a
-            // query name used more than once when its definition references another query name
-            // and then raise ORA-32036. MATERIALIZE pins the documented workaround and also stops
-            // the page computation (and its filter scan) from being evaluated once per reader.
+            // The page CTE is read by the final query and by every direct child aggregate, and it
+            // is the only WITH query name this builder emits. Its definition refers to no other
+            // query name: nested-filter key sets are inline views, not WITH steps, so the
+            // ORA-32036 shape (a query name used more than once whose definition refers to
+            // another query name) cannot occur even when Oracle ignores the hint. MATERIALIZE is
+            // not required for correctness; where Oracle honors it, it keeps the page computation
+            // (and its filter scan) from running once per reader.
             string pageSql = $"SELECT /*+ MATERIALIZE */ {string.Join(", ", pageColumns)} FROM {baseFrom} " +
                              $"WHERE {BuildStructurePredicates(root, pagePredicates)}{BuildOrderBy(root)} " +
                              $"OFFSET 0 ROWS FETCH NEXT {(root.Limit() ?? 1).ToString(CultureInfo.InvariantCulture)} ROWS ONLY";
@@ -792,7 +790,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
         /// <summary>
         /// Rewrites an ANDed predicate for the page computation: a nested-relationship filter
-        /// (an EXISTS over a correlated child) becomes a set-based DISTINCT key CTE joined once.
+        /// (an EXISTS over a correlated child) becomes a set-based DISTINCT key inline view joined
+        /// once.
         /// Predicates nested under OR/NOT are copied unchanged so boolean semantics are preserved.
         /// </summary>
         private Predicate RewritePredicateForPage(
@@ -848,9 +847,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         }
 
         /// <summary>
-        /// Builds the DISTINCT key CTE for one nested-relationship filter and returns the join that
-        /// attaches it to the page. The CTE reads the correlated child columns for the filter's
-        /// conditions in a single set-based pass, replacing per-parent probes.
+        /// Builds the DISTINCT key set for one nested-relationship filter and returns the inline
+        /// join that attaches it to the page. The inline view reads the correlated child columns
+        /// for the filter's conditions in a single set-based pass, replacing per-parent probes.
         /// </summary>
         private bool TryBuildFilterKeySetJoin(
             BaseSqlQueryStructure exists,
@@ -885,16 +884,18 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 Build(exists.Predicates.Where(predicate => !correlationPredicates.Contains(predicate)).ToList()));
             predicates = AddEscapeToLikeClauses(predicates);
 
-            context.Ctes.Add($"{QuoteIdentifier(cteName)} AS ( SELECT DISTINCT {string.Join(", ", keySelect)} " +
-                             $"FROM {fromSql} WHERE {predicates} )");
-
             List<string> joinConditions = new();
             for (int i = 0; i < correlationKeys.Count; i++)
             {
                 joinConditions.Add($"{QuoteIdentifier(cteName)}.{QuoteIdentifier(keyAliases[i])} = {Build(correlationKeys[i].Parent)}");
             }
 
-            join = $" INNER JOIN {QuoteIdentifier(cteName)} ON ({string.Join(" AND ", joinConditions)})";
+            // Inline view, not a WITH step: a query name that both is read more than once and
+            // refers to another query name can raise ORA-32036 when Oracle inlines it. Keeping
+            // every nested-filter key set inline leaves dab_page_cte as the only query name and
+            // it refers to no other query name. The generated alias text still reads like a name.
+            join = $" INNER JOIN ( SELECT DISTINCT {string.Join(", ", keySelect)} " +
+                   $"FROM {fromSql} WHERE {predicates} ) {QuoteIdentifier(cteName)} ON ({string.Join(" AND ", joinConditions)})";
             return true;
         }
 
@@ -981,9 +982,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         }
 
         /// <summary>
-        /// Registers a keyed aggregate CTE for one nested relationship. <see cref="BuildFromSql"/>
-        /// inside <see cref="BuildChildCteSql"/> registers this child's own nested CTEs first,
-        /// which keeps the WITH clause leaf-first (a CTE may only reference earlier CTEs).
+        /// Builds the keyed aggregate SQL for one nested relationship and records the alias the
+        /// select list uses to reference it. The caller wraps the SQL in an inline view, so no
+        /// WITH entry is registered for it.
         /// </summary>
         private bool TryBuildChildCte(
             string joinAlias,
@@ -993,6 +994,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             OracleBuildContext context,
             string? pageJoin,
             out string cteName,
+            out string cteSql,
             out List<(string KeyAlias, string ParentExpression)> joinKeys)
         {
             cteName = $"{joinAlias}_cte";
@@ -1013,9 +1015,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 && child.Joins.Count == 0
                 && IsPrimaryKeyCorrelation(child, correlationKeys);
 
-            string cteSql = BuildChildCteSql(
+            cteSql = BuildChildCteSql(
                 child, correlationPredicates, keyAliases, keyExpressions, context, pageJoin, skipRanking);
-            context.Ctes.Add($"{QuoteIdentifier(cteName)} AS ( {cteSql} )");
             context.CteNameByJoinAlias[joinAlias] = cteName;
             return true;
         }
@@ -1087,28 +1088,26 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // The ranked subquery keeps the child alias and its physical column names, so the
             // descendant joins and their predicates render exactly as they would against the base
             // table. The child's own predicates were already applied inside the ranking block.
-            // Keys and the rank are qualified with the child alias because descendant CTE joins
+            // Keys and the rank are qualified with the child alias because descendant joins
             // share the FROM and expose key columns of their own.
-            // Hoist only when this child is itself page-restricted and has descendants. The rows
-            // CTE references dab_page_cte (or another rows CTE), which is the ORA-32036 inlining
-            // case, so MATERIALIZE is required. Unrestricted queries and depth-1 children keep
-            // the inline subquery, byte for byte. Associative children never reach here.
+            // The ranked row source is always an inline view. A WITH query name that is read more
+            // than once and refers to another query name can raise ORA-32036 when Oracle inlines
+            // it, so only dab_page_cte is emitted as a query name and it refers to none. The trade-
+            // off is that a page-restricted child with descendants repeats this subquery once per
+            // reader (the child aggregate plus each descendant restriction) instead of once.
+            // Associative children never reach here.
             // Limit() can exceed Int32.MaxValue (max-page-size -1 plus the hasNextPage row), so the
             // rank bound stays a uint instead of being parsed back from this text.
             uint rankLimit = child.Limit() ?? 1;
             string rowLimit = rankLimit.ToString(CultureInfo.InvariantCulture);
-            string rankedFrom;
+            string rankedSource = $"( {coreSelect} FROM {baseFrom} WHERE {predicates} )";
+            string rankedFrom = $"{rankedSource} {childAlias}";
             if (pageJoin is not null && child.JoinQueries.Count > 0)
             {
-                string rowsCteName = AllocateRowsCteName(context, child.SourceAlias);
-                string selectList = coreSelect.Substring("SELECT ".Length);
-                context.Ctes.Add($"{QuoteIdentifier(rowsCteName)} AS ( SELECT /*+ MATERIALIZE */ " +
-                                 $"{selectList} FROM {baseFrom} WHERE {predicates} )");
-                rankedFrom = $"{QuoteIdentifier(rowsCteName)} {childAlias}";
                 KeyRestriction descendantRestriction = new()
                 {
-                    FromClause = QuoteIdentifier(rowsCteName),
-                    AliasByParentExpression = BuildRowsCteKeyAliases(child),
+                    FromClause = rankedSource,
+                    AliasByParentExpression = BuildRankedKeyAliases(child),
                     HasRank = !skipRanking,
                     RankLimit = rankLimit,
                     FixedJoinAlias = null
@@ -1117,7 +1116,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             }
             else
             {
-                rankedFrom = $"( {coreSelect} FROM {baseFrom} WHERE {predicates} ) {childAlias}";
                 AddRelationshipJoins(child, context, keyRestriction: null, allowFlatten: true, ref rankedFrom);
             }
 
@@ -1193,10 +1191,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         }
 
         /// <summary>
-        /// Column aliases a hoisted rows CTE exposes for descendant correlation. SELECT DISTINCT
+        /// Column aliases the ranked row source exposes for descendant correlation. SELECT DISTINCT
         /// in the key restriction uses these scalar aliases and never <c>*</c> (ORA-00932 on CLOB).
         /// </summary>
-        private Dictionary<string, string> BuildRowsCteKeyAliases(SqlQueryStructure child)
+        private Dictionary<string, string> BuildRankedKeyAliases(SqlQueryStructure child)
         {
             Dictionary<string, string> aliases = new(StringComparer.Ordinal);
             foreach (LabelledColumn column in child.Columns)
@@ -1225,29 +1223,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             return aliases;
         }
 
-        private static string AllocateRowsCteName(OracleBuildContext context, string sourceAlias)
-        {
-            string name = $"{sourceAlias}_rows_cte";
-            if (context.RowsCteNames.Add(name))
-            {
-                return name;
-            }
-
-            string unique;
-            do
-            {
-                unique = $"{sourceAlias}_rows_cte_{context.NextRowsCteId++}";
-            }
-            while (!context.RowsCteNames.Add(unique));
-
-            return unique;
-        }
-
         /// <summary>
         /// Single-block form used for associative children: all relationship joins participate in
         /// the ranking block, and JSON is aggregated over the top-N rows. Descendants of an
-        /// associative child stay unbounded. The link-table row source is not hoisted, because
-        /// its joins can expose duplicate column names that a rows CTE cannot carry.
+        /// associative child stay unbounded. The link-table row source is not ranked separately,
+        /// because its joins can expose duplicate column names that a ranked derived table cannot
+        /// carry.
         /// </summary>
         private string BuildJoinedChildCteSql(
             SqlQueryStructure child,
