@@ -1347,52 +1347,17 @@ begin
    commit;
 
 
-    -- Insert bookmarks (1 to 10000)
-   execute immediate q'[DECLARE
-      v_counter number := 1 ;
-      BEGIN
-      WHILE v_counter <= 10000 LOOP
-         insert into bookmarks (
-            id,
-            bkname
-         ) values ( v_counter,
-                    'Test Item #'
-                    || lpad(
-                       v_counter,
-                       5,
-                       '0'
-                    ) ) ;
-
-
-
-         v_counter := v_counter + 1 ;
-      END LOOP ;
-
-
-      COMMIT ;
-   END ; ]';
+    -- Insert bookmarks (1 to 10000). One set-based INSERT instead of a 10,000-iteration
+    -- row-by-row loop: this script runs after every mutation test, and the loops were
+    -- about a third of its run time.
+   execute immediate q'[INSERT INTO bookmarks (id, bkname)
+      SELECT LEVEL, 'Test Item #' || LPAD(LEVEL, 5, '0') FROM dual CONNECT BY LEVEL <= 10000]';
+   commit;
 
     -- Insert mappedbookmarks (1 to 10000)
-   execute immediate q'[DECLARE
-      v_counter number := 1 ;
-      BEGIN
-      WHILE v_counter <= 10000 LOOP
-         insert into mappedbookmarks (
-            id,
-            bkname
-         ) values ( v_counter,
-                    'Test Item #'
-                    || lpad(
-                       v_counter,
-                       5,
-                       '0'
-                    ) ) ;
-
-
-         v_counter := v_counter + 1 ;
-      END LOOP ;
-      COMMIT ;
-   END ; ]';
+   execute immediate q'[INSERT INTO mappedbookmarks (id, bkname)
+      SELECT LEVEL, 'Test Item #' || LPAD(LEVEL, 5, '0') FROM dual CONNECT BY LEVEL <= 10000]';
+   commit;
    execute immediate q'[insert into books (
       id,
       title,
