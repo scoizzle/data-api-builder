@@ -524,13 +524,12 @@ namespace Azure.DataApiBuilder.Service.Tests.OracleTests
         public static async Task SetupAsync(TestContext context)
         {
             DatabaseEngine = TestCategory.ORACLE;
+            // InitializeTestFixture resets the database once for the class. Find tests only
+            // issue GET requests and call read-only procedures (get_books, get_book_by_id), so
+            // there is no per-test [TestCleanup] reset: the Oracle schema script takes about a
+            // second, and rerunning it after each of these tests was ~40% of the Oracle suite.
+            // Add a [TestCleanup] reset back if a test here starts writing data.
             await InitializeTestFixture();
-        }
-
-        [TestCleanup]
-        public async Task TestCleanup()
-        {
-            await ResetDbStateAsync();
         }
 
         #endregion
